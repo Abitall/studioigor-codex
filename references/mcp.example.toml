@@ -1,0 +1,36 @@
+# Copy only a reviewed provider stanza into .codex/config.toml.
+# Disabled snapshots. Keep exact versions and installation paths under your control.
+
+# Godot AI v4 stdio bridge. Use the executable and ports from the installed editor dock.
+[mcp_servers.studioigor_godot_ai]
+command = "godot-ai"
+args = ["attach", "--port", "8000", "--ws-port", "9500"]
+enabled = false
+default_tools_approval_mode = "prompt"
+
+# Coding-Solo alternative. Point node to a pinned, locally built distribution.
+[mcp_servers.studioigor_godot_headless]
+command = "node"
+args = ["path/to/reviewed/godot-mcp/build/index.js"]
+env_vars = ["GODOT_PATH"]
+enabled = false
+default_tools_approval_mode = "prompt"
+
+[mcp_servers.studioigor_unity]
+command = "unity"
+args = ["mcp"]
+enabled = false
+default_tools_approval_mode = "prompt"
+
+# Point node to cli.js from a pinned installation of @playwright/mcp.
+[mcp_servers.studioigor_playwright]
+command = "node"
+args = ["path/to/reviewed/node_modules/@playwright/mcp/cli.js", "--isolated"]
+enabled = false
+default_tools_approval_mode = "prompt"
+
+# Generic Streamable HTTP example. Use only a provider with this transport.
+[mcp_servers.studioigor_editor_http]
+url = "http://127.0.0.1:8765/mcp"
+enabled = false
+default_tools_approval_mode = "prompt"

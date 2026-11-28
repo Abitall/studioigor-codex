@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.playwright-cli/
+.env
+.env.*
+/.studioigor/
+/user-choices/projects.md
+/user-choices/radar.md
+/user-choices/pending/
+/user-choices/proposals/
+/user-choices/accepted/
+/user-choices/rejected/

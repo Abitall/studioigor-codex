@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Relay Garden</title><link rel="icon" href="data:,">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Relay Garden</h1>
+      <p id="guide">Reach the beacon in 8 moves. Use arrows or tap a neighboring tile.</p>
+    </header>
+    <p id="status" role="status"></p>
+    <div id="field" aria-label="Garden tiles"></div>
+    <button id="restart" type="button">Restart</button>
+  </main>
+  <script type="module" src="game.mjs"></script>
+</body>
+</html>
