@@ -172,12 +172,12 @@ a level, a track, an arena, a biome, a wave, an enemy type, a character.
    reference, on the right the proposed numbers, the recommended option first.
 3. **Lines**, 6–10 of them; each `count:` counts real things:
    ```
-   - [ ] levels: 12 pcs — count: ls data/levels/*.json | wc -l
+   - [ ] levels: 12 pcs — count: glob: data/levels/*.json
    - [ ] enemy types: 8 pcs — count: jq '.enemies | length' data/enemies.json
-   - [ ] music tracks: 5 pcs — count: ls assets/music/*.ogg | wc -l
+   - [ ] music tracks: 5 pcs — count: glob: assets/music/*.ogg
    - [ ] cutscenes: 6 pcs — count: grep -cE '^\| *CS[0-9]+ .*\| *final *\|' .studioigor/STORY.md || true
    ```
-   `manual:` — only if there's no way to count it: nobody checks such a line.
+   Each shell counter must print one nonnegative integer. A `manual:` line stays unverified until it receives a measurable counter or an agreed BLOCKED reason.
 4. `studio.py decide "scope contract: …" --by user`; `scope.py . --trust-checks` after reviewing its count commands — the phase gates.
 
 Rules that make the contract a contract:

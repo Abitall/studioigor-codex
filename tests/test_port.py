@@ -21,7 +21,9 @@ SCRIPTS = PORT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import autopilot
+import engine_checks
 import refs
+import studio
 
 
 class PortTests(unittest.TestCase):
@@ -49,11 +51,12 @@ class PortTests(unittest.TestCase):
     def git(self, *args, **kwargs):
         return self.run_command("git", *args, **kwargs).stdout.strip()
 
-    def pilot(self, mode="native", failures=2, code="pass"):
+    def pilot(self, mode="native", failures=2, code="pass", goal="reviewed fixture", goal_test="pass"):
         self.git("add", "--", ".")
         self.git("commit", "-m", "test baseline")
         pilot = autopilot.Pilot(self.game)
-        pilot.start(argparse.Namespace(mode=mode, goal="Playable slice", minutes=5,
+        pilot.start(argparse.Namespace(mode=mode, goal=goal, minutes=5, milestone=None, allow_count=[],
+                    goal_test=[json.dumps([sys.executable, "-c", goal_test])] if goal_test else [],
                     tick_minutes=1, max_ticks=5, max_failures=failures,
                     test=[json.dumps([sys.executable, "-c", code])]))
         return pilot
@@ -90,6 +93,172 @@ class PortTests(unittest.TestCase):
         self.assertNotEqual(self.script("studio", "tick", "project under git", check=False).returncode, 0)
         self.script("studio", "tick", "project under git", "--trust-checks")
         self.assertTrue((self.game / "marker.txt").is_file())
+
+    def test_content_gate_counts_files_in_new_and_existing_projects(self):
+        pipe = self.game / ".studioigor/PIPELINE.md"
+        contract = self.game / ".studioigor/SCOPE.md"
+        contract.write_text("## Contract\n- [x] Levels: 2 pieces — count: glob: levels/*.json\n", encoding="utf-8")
+        levels = self.game / "levels"
+        levels.mkdir()
+        (levels / "1.json").write_text("{}")
+        tick = ("studio", "tick", "--phase", "8", "scope contract met")
+        for check in ("builtin:scope", "manual", "python3 {skill}/scripts/scope.py ."):
+            with self.subTest(check=check):
+                line = f"- [ ] scope contract met — check: {check}"
+                pipe.write_text(f"## Phase 8 — Content\n{line}\n", encoding="utf-8")
+                self.assertNotEqual(self.script(*tick, check=False).returncode, 0)
+                self.script("studio", "status")
+                self.assertIn(line, pipe.read_text(encoding="utf-8"))
+                (levels / "2.json").write_text("{}")
+                self.script("studio", "status")
+                self.assertIn("[x] scope contract met", pipe.read_text(encoding="utf-8"))
+                (levels / "2.json").unlink()
+                regression = self.script("studio", "status", "--full", check=False)
+                self.assertEqual(regression.returncode, 1)
+                self.assertIn("REGRESSION", regression.stdout)
+        contract.write_text("## Contract\n- [ ] Maps: 1 piece — count: glob: levels/*.json\n", encoding="utf-8")
+        self.assertIn("missing contract lines", self.script(*tick, check=False).stdout)
+
+    def test_shell_counter_needs_exact_approval(self):
+        contract = self.game / ".studioigor/SCOPE.md"
+        cmd = "echo ran > marker.txt && echo 1"
+        contract.write_text(f"## Contract\n- [ ] Levels: 1 pc — count: {cmd}\n", encoding="utf-8")
+        self.assertNotEqual(self.script("scope", "--allow-count", "echo 1", check=False).returncode, 0)
+        self.assertFalse((self.game / "marker.txt").exists())
+        self.script("scope", "--allow-count", cmd)
+        self.assertTrue((self.game / "marker.txt").exists())
+
+    def test_ambiguous_or_failed_counter_is_not_a_count(self):
+        contract = self.game / ".studioigor/SCOPE.md"
+        counter = self.game / "counter.py"
+        cmd = f'"{sys.executable}" counter.py'
+        contract.write_text(f"## Contract\n- [ ] Levels: 3 pc — count: {cmd}\n", encoding="utf-8")
+        for code, expected in (("print('one level (scanner v3)')", "UNCOUNTED"),
+                               ("print(3)\nraise SystemExit(1)", "UNCOUNTED"),
+                               ("print(0)\nraise SystemExit(1)", "SHORT")):
+            with self.subTest(code=code):
+                counter.write_text(code)
+                result = self.script("scope", "--json", "--trust-checks", check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(json.loads(result.stdout)["lines"][0]["status"], expected)
+
+    def close_phases(self, limit):
+        folder = self.game / ".studioigor"
+        pipe = folder / "PIPELINE.md"
+        text = pipe.read_text(encoding="utf-8")
+        for phase in studio.parse_pipeline(text):
+            if phase["num"] <= limit:
+                for gate in phase["gates"]:
+                    text = text.replace(gate["line"], gate["line"].replace("[ ]", "[x]", 1))
+                for name in phase["files"]:
+                    (folder / name).write_text("Verified in the local fixture.\n", encoding="utf-8")
+        pipe.write_text(text, encoding="utf-8")
+
+    def test_milestone_accepts_only_closed_phases_and_resumes_old_state(self):
+        pilot = self.pilot(goal="Playable slice", goal_test=None)
+        old = pilot.load()
+        del old["milestone"], old["goal_tests"], old["scope_counters"]
+        pilot.save(old)
+        claim = pilot.claim("native")
+        early = pilot.finish(claim["token"], "complete", "claimed slice", [])
+        self.assertEqual(early["status"], "active")
+        self.assertIn("phase 0", early["history"][-1]["detail"])
+        claim = pilot.claim("native")
+        self.close_phases(7)
+        result = pilot.finish(claim["token"], "passed", "playthrough recorded", sorted(autopilot.changed(self.game)))
+        self.assertEqual(result["status"], "complete")
+        self.assertIn("phase 8", autopilot.milestone_gap(self.game, "game"))
+        (self.game / ".studioigor/PIPELINE.md").write_text("")
+        self.assertTrue(autopilot.milestone_gap(self.game, "slice"))
+
+    def test_release_recounts_scope_and_requires_all_target_outputs(self):
+        self.close_phases(10)
+        st = self.game / ".studioigor"
+        (st / "TECH.md").write_text("PLATFORMS: windows, web\n")
+        (st / "SCOPE.md").write_text("## Contract\n- [x] Levels: 1 pcs — count: glob: levels/*.json\n", encoding="utf-8")
+        (self.game / "build").mkdir()
+        (self.game / "build/index.html").write_text("play")
+        self.assertIn("windows", autopilot.milestone_gap(self.game, "build"))
+        (self.game / "build/game.exe").write_bytes(b"fixture")
+        pilot = self.pilot(goal="build", goal_test=None)
+        check = pilot.claim("native")
+        denied = pilot.finish(check["token"], "complete", "release", [])
+        self.assertNotEqual(denied["status"], "complete")
+        check = pilot.claim("native")
+        (self.game / "levels").mkdir()
+        (self.game / "levels/one.json").write_text("{}")
+        passed = pilot.finish(check["token"], "complete", "release", ["levels/one.json"])
+        self.assertEqual(passed["status"], "complete")
+        (st / "TECH.md").write_text("PLATFORMS: windows, console (store)\n")
+        self.assertIn("console", autopilot.build_gap(self.game))
+        with (st / "ENV.md").open("a", encoding="utf-8") as env:
+            env.write("BUILD ARTIFACT console: bundles/console.zip\n")
+        self.assertIn("console", autopilot.build_gap(self.game))
+        (self.game / "bundles").mkdir()
+        (self.game / "bundles/console.zip").write_bytes(b"fixture")
+        self.assertEqual(autopilot.build_gap(self.game), "")
+
+    def test_failed_custom_acceptance_prevents_completion(self):
+        pilot = self.pilot(goal_test="raise SystemExit(4)")
+        check = pilot.claim("native")
+        result = pilot.finish(check["token"], "complete", "done", [])
+        self.assertEqual(result["history"][-1]["outcome"], "failed")
+        self.assertNotEqual(result["status"], "complete")
+
+    def test_incomplete_web_toolchain_and_wrong_version(self):
+        (self.game / "package.json").write_text('{"name":"fixture"}')
+        process = self.script("envcheck", "--engine", "web", "--json", check=False)
+        self.assertEqual(process.returncode, 1)
+        self.assertIn("project Playwright", json.loads(process.stdout)["missing_required"])
+        c = engine_checks.Checks()
+        with patch.object(engine_checks, "output", return_value="v22.10.0"):
+            engine_checks.check_web(c, self.game, "node", "")
+        self.assertFalse(next(i["ok"] for i in c.items if i["name"] == "Node version"))
+
+    def test_old_manual_environment_gate_rechecks_the_project(self):
+        folder = self.game / ".studioigor"
+        pipe = folder / "PIPELINE.md"
+        pipe.write_text(pipe.read_text(encoding="utf-8").replace("builtin:toolchain", "manual"), encoding="utf-8")
+        (folder / "TECH.md").write_text("ENGINE: web\nDIMENSION: 2d\n")
+        (self.game / "package.json").write_text('{"name":"fixture"}')
+        check = self.script("studio", "tick", "tools verified", "--phase", "4", check=False)
+        self.assertEqual(check.returncode, 1)
+        self.assertIn("project Playwright", check.stdout)
+
+    def test_web_dependencies_and_matching_chromium_revisions(self):
+        deps = {name: "1" for name in ("vite", "typescript", "vitest", "eslint", "@playwright/test")}
+        (self.game / "package.json").write_text(json.dumps({"devDependencies": deps}))
+        modules = self.game / "node_modules"
+        for name in (*deps, "playwright-core"):
+            folder = modules / name
+            folder.mkdir(parents=True)
+            (folder / "package.json").write_text('{"version":"1.0.0"}')
+        browsers = [{"name": name, "revision": "50"} for name in ("chromium", "chromium-headless-shell")]
+        (modules / "playwright-core/browsers.json").write_text(json.dumps({"browsers": browsers}))
+        cache = self.scratch / "browser-cache"
+        for name, binary in (("chromium-50", "chrome.exe"), ("chromium_headless_shell-50", "headless_shell.exe")):
+            (cache / name).mkdir(parents=True)
+            (cache / name / binary).write_bytes(b"fixture")
+        with patch("engine_checks.os.environ", dict(os.environ, PLAYWRIGHT_BROWSERS_PATH=str(cache))), \
+                patch("engine_checks.output", return_value="v22.12.1"), patch("engine_checks.shutil.which", return_value="fixture"):
+            c = engine_checks.Checks()
+            engine_checks.check_web(c, self.game, "node", "22.12")
+            self.assertFalse([i["name"] for i in c.items if i["required"] and not i["ok"]])
+            (cache / "chromium-50/chrome.exe").unlink()
+            c = engine_checks.Checks()
+            engine_checks.check_web(c, self.game, "node", "22.12")
+            self.assertEqual([i["name"] for i in c.items if i["required"] and not i["ok"]], ["Playwright chromium"])
+
+    def test_engine_specific_requirements(self):
+        checks = {"godot": "gdformat", "godot-mono": ".NET SDK", "bevy": "wasm32-unknown-unknown",
+                  "unity": "Unity license", "unreal": "Unreal AutomationTool", "defold": "bob.jar"}
+        for engine, evidence in checks.items():
+            c = engine_checks.Checks()
+            with self.subTest(engine=engine), patch("engine_checks.shutil.which", return_value=None):
+                engine_checks.check_engines(c, self.game, None, engine, "", {"web", "android"})
+                missing = [i["name"] for i in c.items if i["required"] and not i["ok"]]
+                self.assertIn(evidence, missing)
+                self.assertIn("Android SDK", [i["name"] for i in c.items if i["required"]])
 
     def test_worktree_isolation_and_native_commit(self):
         pilot = self.pilot()

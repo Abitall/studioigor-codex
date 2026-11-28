@@ -19,5 +19,10 @@ BUILD: <build for the main platform>
 CAPTURE: <capture frames without a human into .studioigor/captures/>
 EDITOR: <open the project in the editor>
 
+<!-- For release outputs, add one field per target, e.g.
+BUILD ARTIFACT windows: packages/game.zip
+BUILD ARTIFACT web: dist/index.html
+-->
+
 ## Pitfalls
 - none

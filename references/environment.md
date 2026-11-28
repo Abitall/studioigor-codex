@@ -1,6 +1,6 @@
 # Engine setup and optional integrations
 
-Start with `envcheck.py --project "<game>" --engine <engine> --json`. Confirm the reported executable with its version and a real hello-project run, test, capture and build. Check current official engine instructions for the OS, editor version and export targets. Record tested commands in `.studioigor/ENV.md`.
+Run `envcheck.py --project "<game>" --engine <engine> --json`. Each item reports its requirement level, result, path, detected version when available, and remediation hint. Exit 1 identifies missing or incompatible requirements. The phase 4 toolchain gate uses the same check. Confirm readiness with a real hello-project run, test, capture and export. Record tested commands in `.studioigor/ENV.md`.
 
 | Stack | Verify locally |
 |---|---|
@@ -11,11 +11,13 @@ Start with `envcheck.py --project "<game>" --engine <engine> --json`. Confirm th
 | Defold | Editor, matching bob.jar Java runtime, target bundle and fixture |
 | Bevy | Rust toolchain, `cargo test`, release build and graphics requirements |
 
+For the upstream web toolchain, diagnostics check Node, npm/npx, Vite, TypeScript, Vitest, ESLint, a project Playwright package and its matching Chromium revisions. A package-free static game uses its HTML entry point and Playwright CLI. Run the actual browser test in either case. [Vite runtime requirements](https://vite.dev/guide/) · [Playwright browser installations](https://playwright.dev/docs/browsers)
+
 Use native Windows executables and paths from PATH or installation directories. When tools are missing, review official installers or platform package manager IDs. Use native channels on macOS and Linux.
 
 ## Optional Codex MCP
 
-Review the upstream source, pin the version and inspect executable arguments before enabling a server. Project configuration lives in `.codex/config.toml`, with trust managed by Codex. Envcheck displays server names and transports without starting servers or printing connection parameters. After enabling one, verify a harmless actual tool call from the chat. [Codex MCP](https://learn.chatgpt.com/docs/extend/mcp)
+Review the source and executable arguments before enabling a server. Project configuration lives in `.codex/config.toml`, with trust managed by Codex. Default diagnostics inventory configured names and transports. For a trusted project, add `--probe-mcp` to request runtime evidence from Codex app-server. Enabled configured servers must report a connection or expose an inventory for this check to pass. Exercise an editor tool in the actual game session to verify editor control. [Codex MCP](https://learn.chatgpt.com/docs/extend/mcp)
 
 [Example TOML](mcp.example.toml) contains disabled samples for Godot, Unity, Playwright and a generic local HTTP editor. Import only reviewed stanzas. For stdio on Windows, use a real executable and an argument array. For Node packages, use the reviewed local entry point with `node.exe` if the command shim is unsuitable. Use Codex-managed OAuth or environment variable references for credentials.
 

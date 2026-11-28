@@ -30,4 +30,6 @@ Use project `.codex/agents/*.toml` when delegation is authorized and available. 
 | 7–8 · Slice and content | [Production](references/production.md), [narrative](references/narrative.md) | Menu-to-result loop, progression and story delivery |
 | 9–10 · Polish and release | [Polish and release](references/polish-release.md) | Measured budgets and local release builds |
 
+Before closing setup, run `envcheck.py --project "<game>"` and verify the hello project. Close phase 8 against live counts in SCOPE.md. For a release, record each promised target in TECH.md and its local build output in ENV.md. Select the autopilot milestone that matches the requested deliverable.
+
 Use the [gauntlet](references/gauntlet.md) for a disputed high-impact quality decision. Consult [state and preferences](references/state.md) for script commands and migration. Use [autopilot](references/autopilot.md) only after explicit approval of scope, tests and local commits. Native Automations are the preferred scheduler. An installed Codex CLI is an optional runner.

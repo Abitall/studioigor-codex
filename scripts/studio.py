@@ -28,6 +28,7 @@ import re
 import subprocess
 import sys
 import time
+import scope
 
 from portable import configure_console, file_lock, user_data
 from datetime import date, datetime
@@ -229,11 +230,22 @@ def parse_pipeline(text: str) -> list[dict]:
             if g:
                 t = g.group(2).strip()
                 cm = re.search(r"—\s*check:\s*(.*)$", t)
+                label = t[:cm.start()].strip() if cm else t
+                check = re.split(r"\s+(?:SKIP:|BLOCKED:|PROXY\s+\d{4}-)", cm.group(1))[0].strip() if cm else "manual"
+                # Resolve old stock gates in memory to preserve existing project records.
+                if int(m.group(1)) == 8 and label == "scope contract met" and check in (
+                    "manual", "python3 {skill}/scripts/scope.py ."
+                ):
+                    check = "builtin:scope"
+                if (int(m.group(1)) == 4 and
+                    (label == "required engine and development tools verified with envcheck.py" and check == "manual"
+                     or check == "python3 {skill}/scripts/envcheck.py --engine {engine}")):
+                    check = "builtin:toolchain"
                 gates.append({
                     "done": g.group(1).lower() == "x",
                     "text": t,
-                    "label": t[: cm.start()].strip() if cm else t,
-                    "check": cm.group(1).strip() if cm else "manual",
+                    "label": label,
+                    "check": check,
                     "pos": offset,
                     "line": line,
                 })
@@ -255,13 +267,32 @@ def gate_kind(g: dict) -> str:
     return "cmd"
 
 
-def run_check(cmd: str, root: Path) -> tuple[bool, str]:
+def run_check(cmd: str, root: Path, trust_checks: bool = False) -> tuple[bool, str]:
     if cmd.startswith("builtin:"):
         key = cmd.removeprefix("builtin:")
         st = root / ST
         files = {name: st / "research" / f"{name}.md" for name in ("stack", "environment", "assets")}
         if key in files:
             return bool(read(files[key]).strip()), f"needs nonempty {files[key].name}"
+        if key == "scope":
+            try:
+                issue = scope.problem(*scope.evaluate(root, trust=trust_checks, record=True))
+            except (ValueError, OSError) as exc:
+                return False, str(exc)
+            return not issue, issue
+        if key == "toolchain":
+            engine = engine_of(root)
+            if not engine:
+                return False, "choose an engine in TECH.md"
+            proc = subprocess.run([sys.executable, str(SKILL / "scripts/envcheck.py"), "--project",
+                                   str(root), "--engine", engine, "--json"],
+                                  capture_output=True, encoding="utf-8", errors="replace")
+            if proc.returncode == 0:
+                return True, ""
+            try:
+                return False, ", ".join(json.loads(proc.stdout)["missing_required"])
+            except (ValueError, KeyError):
+                return False, proc.stderr.strip() or "environment check failed"
         if key == "git":
             ok = git(root, "rev-parse", "--is-inside-work-tree").stdout.strip() == "true"
         elif key == "verified":
@@ -311,7 +342,8 @@ def current_phase(root: Path, phases: list[dict]) -> dict | None:
             if not p.is_file():
                 ph["file_gaps"].append((f, ["file missing"]))
             else:
-                ph_ = placeholders(read(p))
+                body = read(p)
+                ph_ = placeholders(body) if strip_noise(body).strip() else ["file empty"]
                 if ph_:
                     ph["file_gaps"].append((f, ph_))
         if ph["file_gaps"] or any(gate_open(g) for g in ph["gates"]):
@@ -546,7 +578,7 @@ def cmd_status(a) -> int:
                     cmd = subst(g["check"], root)
                     if cmd is None or (not cmd.startswith("builtin:") and not a.trust_checks):
                         continue
-                    ok, _ = run_check(cmd, root)
+                    ok, _ = run_check(cmd, root, a.trust_checks)
                     if ok:
                         set_gate(pipeline, g, "x")
                         ticked.append(f"P{cur['num']}: {g['label']}")
@@ -554,15 +586,14 @@ def cmd_status(a) -> int:
                         break
             if not changed:
                 break
-        if a.full:
-            for ph in parse_pipeline(read(pipeline)):
-                for g in ph["gates"]:
-                    if g["done"] and gate_kind(g) == "cmd":
-                        cmd = subst(g["check"], root)
-                        if cmd and (cmd.startswith("builtin:") or a.trust_checks):
-                            ok, out = run_check(cmd, root)
-                            if not ok:
-                                regress.append(f"P{ph['num']}: {g['label']} — {out}")
+        for ph in parse_pipeline(read(pipeline)):
+            for g in ph["gates"]:
+                if g["done"] and gate_kind(g) == "cmd" and (a.full or g["check"] == "builtin:scope"):
+                    cmd = subst(g["check"], root)
+                    if cmd and (cmd.startswith("builtin:") or a.trust_checks):
+                        ok, out = run_check(cmd, root, a.trust_checks)
+                        if not ok:
+                            regress.append(f"P{ph['num']}: {g['label']} — {out}")
 
     phases = parse_pipeline(read(pipeline))
     cur = current_phase(root, phases)
@@ -576,6 +607,9 @@ def cmd_status(a) -> int:
             print(f"  ! {r}")
 
     if cur is None:
+        if regress:
+            print("\nResolve the failed checks before treating the pipeline as complete.")
+            return 1
         print("\nALL PHASES CLOSED.")
         skipped = [(p["num"], g["label"], g["text"]) for p in phases for g in p["gates"]
                    if "SKIP:" in g["text"] or "BLOCKED:" in g["text"]]
@@ -634,7 +668,7 @@ def cmd_status(a) -> int:
     if n == 8 and not a.no_run:
         sc = SKILL / "scripts" / "scope.py"
         if sc.is_file():
-            p = subprocess.run([sys.executable, str(sc), str(root), "--dry-run"], capture_output=True, text=True)
+            p = subprocess.run([sys.executable, str(sc), str(root), "--dry-run"], capture_output=True, encoding="utf-8")
             print("\n" + "\n".join("  " + l for l in p.stdout.strip().splitlines()[:14]))
 
     waiting = [r for r in ideas(root) if r.get("status", "").lower().startswith("propos")]
@@ -780,7 +814,7 @@ def cmd_tick(a) -> int:
                 print("Review the check command, then rerun with --trust-checks if appropriate.")
                 return 1
             if cmd:
-                ok, out = run_check(cmd, root)
+                ok, out = run_check(cmd, root, a.trust_checks)
                 if not ok:
                     print(f"check fails: {cmd}\n  {out}\nNot ticking. Fix it or use --skip/--block with a reason.")
                     return 1

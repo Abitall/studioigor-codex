@@ -15,10 +15,67 @@ import time
 import uuid
 from pathlib import Path
 
+import studio
+from engine_checks import release_targets
 from portable import atomic_json, atomic_text, configure_console, file_lock
 
 STUDIO = ".studioigor"
 STOP = "manual stop"
+MILESTONES = {"slice": 7, "game": 9, "build": 10}
+LEGACY_GOALS = {"playable slice": "slice", "reach a playable slice": "slice",
+                "vertical slice": "slice", "full game": "game", "release build": "build"}
+
+
+def named_goal(goal: str) -> str | None:
+    name = goal.strip().casefold()
+    return name if name in MILESTONES else LEGACY_GOALS.get(name)
+
+
+def build_gap(root: Path) -> str:
+    """Verify one local output per promised platform, including ignored build products."""
+    tech = studio.read(root / STUDIO / "TECH.md")
+    targets = release_targets(studio.field(tech, "PLATFORMS"))
+    env = re.sub(r"<!--.*?-->", "", studio.read(root / STUDIO / "ENV.md"), flags=re.S)
+    declared = {name.casefold(): value.strip() for name, value in
+                re.findall(r"^BUILD ARTIFACT ([\w-]+):[ \t]*(.+)$", env, re.M)}
+    targets.update(declared)
+    if not targets:
+        return "record release targets in TECH.md and BUILD ARTIFACT <target> in ENV.md"
+    patterns = {"web": ("index.html",), "windows": ("*.exe", "*.msi", "*.msix"),
+                "mac": ("*.dmg", "*.pkg", "*.app/Contents/MacOS/*"), "linux": ("*.AppImage", "*.x86_64", "*.deb"),
+                "android": ("*.apk", "*.aab"), "ios": ("*.ipa",)}
+    for target in sorted(targets):
+        if target in declared:
+            path = Path(declared[target])
+            if path.anchor or ".." in path.parts:
+                return f"BUILD ARTIFACT {target} must be project-relative"
+            files = [root / path]
+        else:
+            files = (p for base in ("build", "builds", "dist", "export") for pat in patterns.get(target, ())
+                     for p in (root / base).rglob(pat))
+        if not any(p.resolve().is_relative_to(root) and p.is_file() and p.stat().st_size for p in files):
+            return f"missing local build for {target}; record its output file as BUILD ARTIFACT {target} in ENV.md"
+    return ""
+
+
+def milestone_gap(root: Path, milestone: str, *, check_build=True) -> str:
+    """Check the recorded production gates without executing project-authored commands."""
+    phases = studio.parse_pipeline(studio.read(root / STUDIO / "PIPELINE.md"))
+    target = MILESTONES[milestone]
+    required = [p for p in phases if p["num"] <= target]
+    if [p["num"] for p in required] != list(range(target + 1)):
+        return f"PIPELINE.md must contain phases 0 through {target} in order"
+    for phase in required:
+        if not phase["gates"]:
+            return f"phase {phase['num']} has no gates"
+        if current := studio.current_phase(root, [phase]):
+            gates = [g["label"] for g in current["gates"] if studio.gate_open(g)]
+            gaps = [name for name, _ in current["file_gaps"]]
+            return f"phase {phase['num']} still needs " + ", ".join(gates + gaps)
+        for gate in phase["gates"]:
+            if "BLOCKED:" in gate["text"]:
+                return f"phase {phase['num']} is blocked: {gate['label']}"
+    return build_gap(root) if check_build and milestone == "build" else ""
 
 
 class PilotError(RuntimeError):
@@ -114,6 +171,9 @@ class Pilot:
         state = json.loads(self.file.read_text(encoding="utf-8"))
         if state.get("schema") != 1:
             raise PilotError("Unsupported autopilot state schema")
+        state.setdefault("milestone", named_goal(state["goal"]))
+        state.setdefault("goal_tests", [])
+        state.setdefault("scope_counters", [])
         return state
 
     def save(self, state: dict) -> None:
@@ -133,6 +193,9 @@ class Pilot:
         for row in state["history"]:
             sha = f" | commit {row['commit']}" if row.get("commit") else ""
             rows.append(f"- {row['tick']}. {row['outcome']} | {row['detail']}{sha}")
+        run = studio.field(studio.read(self.root / STUDIO / "ENV.md"), "RUN")
+        if run and not studio.PLACEHOLDER.search(run):
+            rows[2:2] = [f"How to play: `{run}`", ""]
         rows += ["", "Review the game, .studioigor/DECISIONS.md and any PROXY gates before sign-off.", ""]
         atomic_text(out, "\n".join(rows))
         return out
@@ -160,6 +223,13 @@ class Pilot:
                 raise PilotError("All limits must be positive")
             if args.mode == "cli" and not shutil.which("codex"):
                 raise PilotError("codex CLI is unavailable")
+            selected = getattr(args, "milestone", None)
+            milestone = selected or named_goal(args.goal)
+            if selected and named_goal(args.goal) not in (None, selected):
+                raise PilotError("The named goal and --milestone disagree")
+            goal_tests = test_commands(getattr(args, "goal_test", []))
+            if not milestone and not goal_tests:
+                raise PilotError("For a custom goal, specify --milestone or a goal-specific --goal-test")
             self.home.mkdir(parents=True, exist_ok=True)
             state = {
                 "schema": 1, "id": uuid.uuid4().hex, "root": str(self.root), "branch": branch,
@@ -168,6 +238,7 @@ class Pilot:
                 "tick_seconds": 60 * args.tick_minutes, "max_ticks": args.max_ticks,
                 "max_failures": args.max_failures, "failures": 0, "lease": None,
                 "tests": test_commands(args.test), "history": [], "dirty_retry": False,
+                "milestone": milestone, "goal_tests": goal_tests, "scope_counters": getattr(args, "allow_count", []),
             }
             self.save(state)
             self.report(state)
@@ -179,7 +250,7 @@ class Pilot:
         self.report(state)
 
     def public(self, state: dict) -> dict:
-        result = {key: value for key, value in state.items() if key != "tests"}
+        result = {key: value for key, value in state.items() if key not in {"tests", "goal_tests", "scope_counters"}}
         result["test_count"] = len(state["tests"])
         result["report"] = str(Path(state["root"]) / STUDIO / "autopilot" / "REPORT.md")
         return result
@@ -218,7 +289,8 @@ class Pilot:
                      "verifying": False}
             state["lease"] = lease
             self.save(state)
-            return {"claimed": True, "goal": state["goal"], "root": state["root"], **lease}
+            return {"claimed": True, "goal": state["goal"], "milestone": state["milestone"],
+                    "root": state["root"], **lease}
 
     def require_lease(self, state: dict, token: str) -> dict:
         self.ensure_checkout(state)
@@ -240,7 +312,7 @@ class Pilot:
         if state["stop"]:
             self.close(state, "stopped", STOP)
         elif result == "complete":
-            self.close(state, "complete", "reported goal reached; user review pending")
+            self.close(state, "complete", "goal checks passed; user review pending")
         elif result == "blocked":
             self.close(state, "stopped", "worker needs a user decision")
         elif state["failures"] >= state["max_failures"]:
@@ -303,8 +375,12 @@ class Pilot:
             stdin = open(os.devnull, "rb")
         env = {**os.environ, "STUDIOIGOR_AUTOPILOT": "1"} if prompt is not None else None
         with stdin, log.open("wb") as output:
-            process = subprocess.Popen(argv, cwd=self.root, env=env, stdin=stdin, stdout=output,
-                                       stderr=subprocess.STDOUT, start_new_session=os.name != "nt")
+            try:
+                process = subprocess.Popen(argv, cwd=self.root, env=env, stdin=stdin, stdout=output,
+                                           stderr=subprocess.STDOUT, start_new_session=os.name != "nt")
+            except OSError as exc:
+                output.write(f"Could not launch {Path(argv[0]).name}: {exc.strerror}\n".encode("utf-8"))
+                return 1, ""
             try:
                 while process.poll() is None:
                     if stopped := self.interruption(lease):
@@ -333,20 +409,40 @@ class Pilot:
             actual = changed(self.root)
             if set(paths) != actual:
                 raise PilotError("Use --path once for each reviewed changed file (Git paths, including deletions)")
-            if not actual and result != "complete":
+            if not actual and result != "complete" and not state["milestone"]:
                 return self.outcome(state, "failed", "Iteration produced no tracked game progress")
             before_tests = fingerprint(self.root, actual)
             lease["verifying"] = True
             self.save(state)
         log_dir = self.home / state["id"]
         log_dir.mkdir(exist_ok=True)
-        for i, argv in enumerate(state["tests"], 1):
+        milestone = state["milestone"]
+        # Approved build tests can produce ignored release artifacts during verification.
+        gap = milestone_gap(self.root, milestone, check_build=False) if milestone else ""
+        candidate = not gap and (bool(milestone) or result == "complete")
+        if candidate and not milestone and not state["goal_tests"]:
+            gap = "Legacy custom goal needs acceptance criteria. Restart with --goal-test or --milestone."
+            candidate = False
+        checks = list(state["tests"])
+        scope_index = None
+        if candidate:
+            checks.extend(state["goal_tests"])
+            if milestone in ("game", "build"):
+                counter = [sys.executable, "-B", str(Path(__file__).with_name("scope.py")), str(self.root)]
+                for command in state["scope_counters"]:
+                    counter.extend(["--allow-count", command])
+                checks.append(counter)
+                scope_index = len(checks)
+        for i, argv in enumerate(checks, 1):
             rc, stopped = self.run_process(argv, lease, log_dir / f"{lease['tick']}-test-{i}.log")
             if rc or stopped:
                 with file_lock(self.lock):
                     state = self.load()
                     self.require_lease(state, token)
-                    return self.outcome(state, stopped or "failed", f"Test {i} exited with code {rc}")
+                    reason = f"Test {i} exited with code {rc}"
+                    if i == scope_index:
+                        reason = f"Content scope check failed; see iteration {lease['tick']} test {i} log"
+                    return self.outcome(state, stopped or "failed", reason)
         with file_lock(self.lock):
             state = self.load()
             self.require_lease(state, token)
@@ -357,6 +453,14 @@ class Pilot:
                     or git_text(self.root, "rev-parse", "HEAD") != state["head"]):
                 self.close(state, "attention", "Tests changed reviewed content, the index or HEAD")
                 raise PilotError("Tests must leave reviewed files and the Git index unchanged")
+            if candidate and milestone:
+                gap = milestone_gap(self.root, milestone)
+                candidate = not gap
+            if candidate:
+                result = "complete"
+            elif result == "complete" or not actual:
+                result = "passed" if actual else "failed"
+                detail = gap or "Iteration produced no tracked game progress"
             commit = ""
             if actual:
                 # Exact pathspecs include deletions, without selecting unrelated files.
@@ -388,6 +492,7 @@ class Pilot:
             "\"detail\":\"brief evidence\",\"paths\":[\"reviewed/Git-path\"]}. "
             "Include every changed file and no secrets. Use complete only if the agreed goal is reached. "
             f"\nAuthorized game goal: {state['goal']}\nIteration deadline (UTC epoch seconds): {lease['deadline']}\n"
+            f"Production milestone: {state['milestone'] or 'custom acceptance test'}.\n"
         )
         cli = shutil.which("codex")
         if not cli:
@@ -436,6 +541,9 @@ def main() -> int:
                        help="the user approved this run, test commands and local commits")
     start.add_argument("--mode", choices=("native", "cli"), default="native")
     start.add_argument("--goal", required=True)
+    start.add_argument("--milestone", choices=MILESTONES, help="production milestone for a free-form brief")
+    start.add_argument("--goal-test", action="append", default=[], help="goal acceptance command as JSON argv")
+    start.add_argument("--allow-count", action="append", default=[], help="exact reviewed shell counter for final scope verification")
     start.add_argument("--test", action="append", required=True, help="approved test command as JSON argv")
     start.add_argument("--minutes", type=int, default=60)
     start.add_argument("--tick-minutes", type=int, default=10)

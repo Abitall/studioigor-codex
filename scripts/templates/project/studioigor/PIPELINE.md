@@ -38,7 +38,7 @@ files: TECH.md
 ## Phase 4 — Environment
 files: ENV.md
 - [ ] research of the best engine setup done — check: builtin:environment
-- [ ] required engine and development tools verified with envcheck.py — check: manual
+- [ ] required engine and development tools verified with envcheck.py — check: builtin:toolchain
 - [ ] editor integration verified or headless fallback recorded — check: manual
 - [ ] hello project: TEST and CAPTURE pass (studio.py verify) — check: builtin:verified
 - [ ] user saw the project running on their machine — check: user
@@ -66,7 +66,7 @@ files:
 
 ## Phase 8 — Content
 files: SCOPE.md
-- [ ] scope contract met — check: manual
+- [ ] scope contract met — check: builtin:scope
 - [ ] contact sheet of all units shown; neighbors differ on ≥2 axes — check: manual
 - [ ] story played from start to finale (if story-driven) — check: manual
 - [ ] user played the new content — check: user

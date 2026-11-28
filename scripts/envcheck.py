@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Report usable local tools and configured MCP names without starting MCP servers."""
+"""Verify the selected engine toolchain and optionally probe trusted Codex MCP servers."""
 from __future__ import annotations
 
 import argparse
@@ -12,13 +12,14 @@ import sys
 import tomllib
 from pathlib import Path
 
+from engine_checks import Checks, check_engines, parse_targets, version
 from portable import configure_console
 
 ENGINES = ("godot", "godot-mono", "unity", "unreal", "web", "defold", "bevy")
 TOOLS = {
     "godot": ("godot", "godot4"),
-    "godot-mono": ("godot-mono", "godot-mono4"),
-    "unity": ("Unity", "unity-editor"),
+    "godot-mono": ("godot-mono", "godot-mono4", "godot_mono", "godot"),
+    "unity": ("unity-editor", "Unity"),
     "unreal": ("UnrealEditor",),
     "web": ("node",),
     "defold": ("Defold",),
@@ -60,8 +61,11 @@ def engine_patterns(engine: str) -> tuple[tuple[Path, str], ...]:
             "unreal": "UE_*/Engine/Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor",
             "defold": "Defold.app/Contents/MacOS/Defold",
         }
+        if engine == "unreal":
+            return tuple((p, patterns[engine]) for p in (Path("/Users/Shared/Epic Games"), Path.home() / "Epic Games", program_files))
     else:
-        return ()
+        program_files = Path.home()
+        patterns = {"unity": "Unity/Hub/Editor/*/Editor/Unity", "unreal": "UnrealEngine/Engine/Binaries/Linux/UnrealEditor"}
     return ((program_files, patterns[engine]),) if engine in patterns else ()
 
 
@@ -97,6 +101,8 @@ def main() -> int:
     parser.add_argument("--dimension", choices=("2d", "3d"), type=str.lower)
     parser.add_argument("--platforms", help="comma-separated targets")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--probe-mcp", action="store_true",
+                        help="ask Codex to discover tools for the configured servers in this trusted project")
     args = parser.parse_args()
     project = Path(args.project).resolve()
     if not project.is_dir():
@@ -105,18 +111,19 @@ def main() -> int:
     fields = dict(re.findall(r"^([A-Z ]+):[ \t]*(.+)$", tech.read_text(encoding="utf-8"),
                              re.M)) if tech.is_file() else {}
     engine = args.engine or fields.get("ENGINE", "").split(" ")[0].lower()
+    invalid_engine = engine and not engine.startswith("<") and engine not in ENGINES
     if engine not in ENGINES:
         engine = None
     dimension = args.dimension or fields.get("DIMENSION", "").lower()
     platforms = args.platforms or fields.get("PLATFORMS", "")
-    items = []
-
-    def add(name, path, required=False, hint=""):
-        items.append({"name": name, "path": path, "required": required, "hint": hint})
-
-    add("Python", sys.executable, True)
-    add("Git", shutil.which("git"), True, "https://git-scm.com/downloads")
-    for name in ("codex", "git-lfs", "ffmpeg", "ffprobe", "yt-dlp", "magick", "playwright-cli"):
+    checks = Checks()
+    add = checks.add
+    if invalid_engine:
+        add("supported ENGINE in TECH.md", None, True, ", ".join(ENGINES))
+    add("Python", sys.executable, True, ok=sys.version_info >= (3, 11), version=platform.python_version())
+    checks.tool("Git", "git", minimum=(2, 31))
+    checks.tool("git-lfs", "git-lfs", "version")
+    for name in ("codex", "ffmpeg", "ffprobe", "yt-dlp", "magick", "playwright-cli", "gh"):
         add(name, shutil.which(name))
     if dimension != "2d":
         if os.name == "nt":
@@ -128,35 +135,57 @@ def main() -> int:
             patterns = ()
         add("Blender", find_tool("blender", patterns=patterns), hint="https://www.blender.org/download/")
     if engine:
-        add(engine, find_tool(*TOOLS[engine], patterns=engine_patterns(engine)), True, INSTALL_SITES[engine])
-    if engine == "godot-mono":
-        add("dotnet", shutil.which("dotnet"), True, "https://dotnet.microsoft.com/download")
-    if engine == "web":
-        add("npm", shutil.which("npm"))
-        add("project Playwright", str(project / "node_modules") if any(
-            (project / "node_modules" / name / "package.json").is_file()
-            for name in ("playwright", "playwright-core", "@playwright/test")) else None)
-    if "android" in platforms.lower():
-        add("Android SDK", os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT"))
-        add("Java", shutil.which("java"))
-    if "ios" in platforms.lower():
-        add("Xcode CLI", shutil.which("xcodebuild"))
+        wanted = fields.get("ENGINE VERSION", "")
+        binary = find_tool(*TOOLS[engine], patterns=engine_patterns(engine))
+        if engine == "unity":
+            # The CLI and editor may both be named Unity on a case-insensitive PATH.
+            installed = [p for directory, pattern in engine_patterns(engine)
+                         for p in directory.glob(pattern) if p.is_file()]
+            settings = project / "ProjectSettings/ProjectVersion.txt"
+            pin = version(settings.read_text(encoding="utf-8")) if settings.is_file() else version(wanted)
+            if installed:
+                binary = str(next((p for p in installed if pin and pin in p.parts), sorted(installed)[-1]))
+        add(engine, binary, True, INSTALL_SITES[engine])
+        check_engines(checks, project, binary, engine, wanted, parse_targets(platforms))
     servers, issues = configured_servers(project)
-    missing = [item["name"] for item in items if item["required"] and not item["path"]]
+    if engine:
+        key = {"web": "playwright", "bevy": "bevy|brp", "godot-mono": "godot"}.get(engine, engine)
+        integrations = [s["name"] for s in servers if s["enabled"] and re.search(key, s["name"], re.I)]
+        add("editor/browser MCP configuration", ", ".join(integrations), False,
+            "Verify the editor integration in Codex or record the headless workflow")
+    probed = False
+    if args.probe_mcp:
+        from mcp_probe import probe
+        try:
+            if issues:
+                raise RuntimeError("Cannot verify MCP with unreadable configuration")
+            runtime = probe(project)
+            probed = True
+            for server in servers:
+                server["runtime"] = runtime.get(server["name"], "unavailable")
+                if server["enabled"]:
+                    add("MCP " + server["name"], None, True, ok=server["runtime"] == "connected")
+        except (OSError, RuntimeError, ValueError) as exc:
+            issues.append(str(exc))
+            add("Codex MCP status probe", None, True)
+    items = checks.items
+    missing = [item["name"] for item in items if item["required"] and not item["ok"]]
     report = {"os": platform.system(), "engine": engine, "platforms": platforms,
               "ok": not missing, "missing_required": missing, "items": items,
-              "mcp": servers, "mcp_probed": False, "warnings": issues}
+              "missing_recommended": [i["name"] for i in items if not i["required"] and not i["ok"]],
+              "mcp": servers, "mcp_probed": probed, "warnings": issues}
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
         print(f"{report['os']} | engine: {engine or 'undecided'}")
         for item in items:
             label = "required" if item["required"] else "optional"
-            print(f"  {item['name']} ({label}): {item['path'] or 'missing'}"
-                  + (f" — {item['hint']}" if not item["path"] and item["hint"] else ""))
+            print(f"  {item['name']} ({label}): {'OK' if item['ok'] else 'MISSING/INCOMPATIBLE'} "
+                  f"{item['version']} {item['path'] or ''}"
+                  + (f" — {item['hint']}" if not item["ok"] and item["hint"] else ""))
         for server in servers:
             print(f"  MCP {server['name']} ({server['scope']}, {server['transport']}): "
-                  f"{'configured' if server['enabled'] else 'disabled'}; runtime untested")
+                  f"{'configured' if server['enabled'] else 'disabled'}; {server.get('runtime', 'runtime untested')}")
         for issue in issues:
             print(f"  warning: {issue}")
     return int(bool(missing))

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Scope count: what exists versus what .studioigor/SCOPE.md promises.
 
-Each contract line carries `count:` — a command that prints a number. The script
-runs them from the project root, compares with the target and prints the breakdown.
+Each contract line carries a project-relative file glob or a reviewed shell
+command that prints one integer. The script compares each count with its target.
 It keeps a baseline of line names: if a line disappeared, it says so — deleting a
 contract line is the quietest way to lower the bar.
 
@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from portable import configure_console
+from portable import atomic_json, configure_console
 import re
 import subprocess
 import sys
@@ -30,7 +30,7 @@ def parse(text: str) -> list[dict]:
     """One dict per contract line: name, target, unit, count command, state."""
     lines = []
     m = re.search(r"^##\s+Contract\s*$", text, re.M)
-    body = text[m.end():] if m else text
+    body = re.split(r"^##\s+", text[m.end():], maxsplit=1, flags=re.M)[0] if m else text
     for raw in body.splitlines():
         g = GATE.match(raw.strip())
         if not g:
@@ -46,27 +46,84 @@ def parse(text: str) -> list[dict]:
             "unit": (nm.group(3) if nm else "").strip(),
             "count": cm.group(1).strip() if cm else "",
             "ticked": g.group(1).lower() == "x",
-            "blocked": "BLOCKED:" in t,
+            "blocked": bool(re.search(r"\bBLOCKED:\s*\S", head)),
         })
     return lines
 
 
-def run_count(cmd: str, cwd: Path) -> tuple[int | None, str]:
-    """Run a `count:` command and take the last number it prints."""
+def run_count(cmd: str, cwd: Path, trusted: bool) -> tuple[int | None, str]:
+    """Evaluate a local glob or an explicitly approved integer-producing command."""
     if not cmd or cmd.startswith("manual:") or PLACEHOLDER.search(cmd):
         return None, "not counted"
+    if cmd.startswith("glob:"):
+        pattern = cmd[5:].strip()
+        if not pattern or Path(pattern).anchor or ".." in Path(pattern).parts:
+            return None, "expected a project-relative file glob"
+        try:
+            return sum(1 for p in cwd.glob(pattern) if p.is_file()
+                       and p.resolve().is_relative_to(cwd)), ""
+        except (OSError, ValueError, RuntimeError) as exc:
+            return None, f"invalid file glob: {exc}"
+    if not trusted:
+        return None, "review this counter before using --trust-checks"
     try:
         p = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True,
                            text=True, timeout=120)
     except subprocess.TimeoutExpired:
         return None, "timeout"
-    # grep -c prints 0 and exits with code 1 — that is an honest zero, not an error.
-    if p.returncode != 0 and not (p.returncode == 1 and re.fullmatch(r"\s*\d+\s*", p.stdout or "")):
+    count = p.stdout.strip()
+    # grep -c reports no matches with a single zero and status 1.
+    if p.returncode != 0 and not (p.returncode == 1 and count == "0" and not p.stderr.strip()):
         return None, f"exit {p.returncode}: {(p.stderr or p.stdout).strip()[:60]}"
-    nums = re.findall(r"-?\d+", p.stdout)
-    if not nums:
-        return None, f"did not print a number: {p.stdout.strip()[:60]}"
-    return int(nums[-1]), ""
+    if not re.fullmatch(r"[0-9]{1,18}", count):
+        return None, "counter must print one nonnegative integer"
+    return int(count), ""
+
+
+def evaluate(root: Path, *, trust=False, approved=(), record=False):
+    run = root / ".studioigor"
+    src = run / "SCOPE.md"
+    lines = parse(src.read_text(encoding="utf-8", errors="replace"))
+
+    results = []
+    for line in lines:
+        target = int(line["target"]) if re.fullmatch(r"[0-9]{1,12}", line["target"]) else None
+        have, note = (None, "")
+        if line["blocked"]:
+            status = "BLOCKED"
+        elif target is None or PLACEHOLDER.search(line["name"]):
+            status, note = "UNCOUNTED", "incomplete contract line or invalid target"
+        else:
+            have, note = run_count(line["count"], root, trust or line["count"] in approved)
+            if have is None:
+                status = "UNCOUNTED"
+            else:
+                status = "MET" if have >= target else "SHORT"
+        results.append({**line, "have": have, "target_n": target,
+                        "status": status, "note": note})
+
+    # Tamper check: a contract line that used to exist and no longer does.
+    bl = run / BASELINE
+    baseline = json.loads(bl.read_text(encoding="utf-8")) if bl.is_file() else {"names": []}
+    if not isinstance(baseline, dict) or not isinstance(baseline.get("names"), list) or not all(
+        isinstance(name, str) for name in baseline["names"]
+    ):
+        raise ValueError(f"invalid scope baseline: {bl.name}")
+    known = baseline["names"]
+    names = [line["name"] for line in lines if not PLACEHOLDER.search(line["name"])]
+    gone = [k for k in known if k not in names]
+    if record and names and not gone and set(names) != set(known):
+        atomic_json(bl, {"names": sorted(set(names))})
+    return results, gone
+
+
+def problem(results, gone):
+    if gone:
+        return "missing contract lines: " + ", ".join(gone)
+    if not results:
+        return "no contract lines"
+    return "; ".join(f"{r['name']}: {r['status']} ({r['note'] or str(r['have']) + '/' + str(r['target_n'])})"
+                     for r in results if r["status"] not in ("MET", "BLOCKED"))
 
 
 def main() -> int:
@@ -74,61 +131,28 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path, nargs="?", default=Path.cwd())
     parser.add_argument("--json", action="store_true")
-    parser.add_argument("--trust-checks", action="store_true",
-                        help="execute reviewed count commands and update the baseline")
-    parser.add_argument("--dry-run", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--trust-checks", action="store_true", help="execute reviewed shell counters")
+    parser.add_argument("--allow-count", action="append", default=[], help="one exact reviewed counter")
+    parser.add_argument("--dry-run", action="store_true", help="read-only file counts without shell execution")
     args = parser.parse_args()
-    execute = args.trust_checks and not args.dry_run
     root = args.root.resolve()
-    for d in [root, *root.parents]:
-        if (d / ".studioigor").is_dir():
-            root = d
-            break
-    run = root / ".studioigor"
-    src = run / "SCOPE.md"
-    if not src.is_file():
-        print(f"error: no {src}", file=sys.stderr)
+    root = next((p for p in (root, *root.parents) if (p / ".studioigor").is_dir()), root)
+    try:
+        results, gone = evaluate(root, trust=args.trust_checks and not args.dry_run,
+                                 approved=() if args.dry_run else args.allow_count,
+                                 record=args.trust_checks and not args.dry_run)
+    except (OSError, ValueError) as exc:
+        print(f"scope: {exc}", file=sys.stderr)
         return 2
-    cwd = root
-
-    lines = parse(src.read_text(encoding="utf-8", errors="replace"))
-    real = [l for l in lines if not PLACEHOLDER.search(l["name"])]
-
-    results = []
-    for l in real:
-        have, note = (run_count(l["count"], cwd) if execute
-                      else (None, "preview; review count command before --trust-checks"))
-        try:
-            target = int(re.sub(r"\D", "", l["target"]) or 0)
-        except ValueError:
-            target = 0
-        if l["blocked"]:
-            status = "BLOCKED"
-        elif have is None:
-            status = "UNCOUNTED"
-        elif target and have >= target:
-            status = "MET"
-        else:
-            status = "SHORT"
-        results.append({**l, "have": have, "target_n": target,
-                        "status": status, "note": note})
-
-    # Tamper check: a contract line that used to exist and no longer does.
-    bl = run / BASELINE
-    known = json.loads(bl.read_text()).get("names", []) if bl.is_file() else []
-    names = [l["name"] for l in real]
-    gone = [k for k in known if k not in names]
-    if execute and real and not gone:
-        bl.write_text(json.dumps({"names": sorted(set(known) | set(names))}, indent=2))
 
     if args.json:
         print(json.dumps({"lines": results, "deleted": gone}, indent=2, ensure_ascii=False))
     else:
         print(f"scope — {root.name}")
-        if not real:
+        if not results:
             print("  no contract lines yet — SCOPE.md is still the template.")
             return 1
-        width = max(len(l["name"]) for l in real)
+        width = max(len(l["name"]) for l in results)
         for r in results:
             have = "?" if r["have"] is None else r["have"]
             mark = {"MET": "✓", "SHORT": "·", "BLOCKED": "▪", "UNCOUNTED": "?"}[r["status"]]
@@ -149,8 +173,7 @@ def main() -> int:
             print("    Lines are never deleted — only ticked or marked BLOCKED: <why>.")
             print("    Restore them or mark them BLOCKED with a reason.")
 
-    open_lines = [r for r in results if r["status"] in ("SHORT", "UNCOUNTED")]
-    return int(not real or bool(open_lines or gone))
+    return int(bool(problem(results, gone)))
 
 
 if __name__ == "__main__":

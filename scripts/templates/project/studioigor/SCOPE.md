@@ -7,6 +7,7 @@ the numbers are refined in phase 8. Lines are never deleted — they are ticked 
 Line syntax:
 
     - [ ] <name>: <N> <unit> — count: <command that prints a number>
+    - [ ] Levels: 4 maps — count: glob: data/levels/*.json
 
 ## Reference inventory
 <what the reference game has: levels, enemies, weapons, tracks, hours>
